@@ -5,9 +5,10 @@
   "type": "module",
   "scripts": {
     "deploy": "wrangler deploy",
-    "dev": "wrangler dev"
+    "dev": "wrangler dev",
+    "check": "node --check src/index.js"
   },
   "devDependencies": {
-    "wrangler": "^4.55.0"
+    "wrangler": "^4.177.0"
   }
 }
