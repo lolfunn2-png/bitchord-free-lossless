@@ -1,384 +1,336 @@
 /**
- * BitChord HTTP Source Addon - Citrus Lossless
- * Author: Asphyx
- * Platform: Cloudflare Workers (Module Worker)
+ * Citrus Hybrid Music Add-on
+ * Sources: Audius, Jamendo (optional API client ID), Internet Archive (license-filtered FLAC)
+ * Audio is labeled from the actual container signature, never assumed lossless.
  */
 
-const BASE_URL = "https://tracks.monochrome.st";
-const SEARCH_PATH = "/search";
-const SEARCH_PARAM = "q";
-const TRACK_PATH = "/track/";
-
 const OWNER = "Asphyx";
-const CHECK_VALID_LOSSLESS = 0;
-const ALLOW_DOWNLOADS = 1;
+const AUDIUS_API = "https://api.audius.co/v1";
+const JAMENDO_API = "https://api.jamendo.com/v3.0";
+const IA_SEARCH = "https://archive.org/advancedsearch.php";
 const MEDIA_TTL_SECONDS = 3600;
 
 const MANIFEST = {
   id: "dev.asphyx.citrus",
-  name: "Citrus Lossless",
-  version: "2.4.1-native",
+  name: "Citrus Hybrid",
+  version: "3.0.0",
   author: OWNER,
   owner: OWNER,
-  description: "Citrus Lossless - Powered By Monochrome (FLAC / Lossless / Hi-Res)",
+  description: "Citrus Hybrid - Audius, Jamendo, and license-filtered Internet Archive",
   resources: ["search", "stream"],
-  allowDownloads: ALLOW_DOWNLOADS,
-  checkValidLossless: CHECK_VALID_LOSSLESS,
-  qualities: ["FLAC", "Lossless", "Hi-Res"],
+  allowDownloads: 0,
+  checkValidLossless: 0,
+  qualities: ["FLAC", "MP3", "M4A"],
 };
 
-const UPSTREAM_HEADERS = {
-  Origin: "https://monochrome.st",
-  Referer: "https://monochrome.st/",
-  "User-Agent":
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-  Accept: "*/*",
-  "Accept-Language": "en-US,en;q=0.9",
-  Connection: "keep-alive",
-  "Sec-Fetch-Dest": "audio",
-  "Sec-Fetch-Mode": "no-cors",
-  "Sec-Fetch-Site": "same-site",
-};
-
-const CORS_HEADERS = {
+const CORS = {
   "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "GET, OPTIONS, HEAD",
+  "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
   "Access-Control-Allow-Headers": "*",
-  "Access-Control-Expose-Headers":
-    "Content-Length, Content-Range, Accept-Ranges, Content-Type",
+  "Access-Control-Expose-Headers": "Content-Length, Content-Range, Accept-Ranges, Content-Type",
 };
 
-// Helpers
-
-function json(data, status = 200, extra = {}) {
+function json(data, status = 200) {
   return new Response(JSON.stringify(data), {
     status,
-    headers: {
-      "Content-Type": "application/json; charset=utf-8",
-      "Cache-Control": "no-store",
-      ...CORS_HEADERS,
-      ...extra,
-    },
+    headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", ...CORS },
   });
 }
 
-function errorResponse(status, message, extra = {}) {
-  return json({ error: message, status }, status, extra);
+function fail(status, message) {
+  return json({ error: message, status }, status);
 }
 
-class UpstreamError extends Error {
-  constructor(status, message) {
-    super(message);
-    this.status = status;
-  }
+class ProviderError extends Error {
+  constructor(status, message) { super(message); this.status = status; }
 }
 
-async function upstreamFetch(url, extraHeaders = {}, retry = true) {
-  let res;
-  try {
-    res = await fetch(url, {
-      headers: { ...UPSTREAM_HEADERS, ...extraHeaders },
-      cf: { cacheTtl: 0 },
+async function getJson(url, headers = {}) {
+  const res = await fetch(url, { headers, cf: { cacheTtl: 0 } });
+  if (!res.ok) throw new ProviderError(res.status, "Provider HTTP " + res.status);
+  return res.json();
+}
+
+function text(v) {
+  return typeof v === "string" ? v.trim() : "";
+}
+
+function audiusArtwork(t) {
+  const a = t.artwork;
+  if (typeof a === "string") return a;
+  if (a && typeof a === "object") return a["480x480"] || a["150x150"] || a["1000x1000"] || "";
+  return "";
+}
+
+async function searchAudius(q, env) {
+  const u = new URL(AUDIUS_API + "/tracks/search");
+  u.searchParams.set("query", q);
+  u.searchParams.set("limit", "12");
+  u.searchParams.set("sort_method", "relevant");
+  const headers = env && env.AUDIUS_API_KEY ? { "x-api-key": env.AUDIUS_API_KEY } : {};
+  const body = await getJson(u, headers);
+  const rows = Array.isArray(body.data) ? body.data : [];
+  return rows
+    .filter(t => t && t.id && !t.is_stream_gated && t.is_streamable !== false)
+    .map(t => ({
+      id: "aud:" + String(t.id),
+      title: text(t.title),
+      artist: text(t.user && (t.user.name || t.user.handle)) || "Audius artist",
+      album: text(t.album && t.album.title) || undefined,
+      duration: Number(t.duration) || undefined,
+      artworkURL: audiusArtwork(t) || undefined,
+      format: "mp3",
+      audioQuality: "MP3",
+      source: "Audius",
+    }))
+    .filter(t => t.title);
+}
+
+async function searchJamendo(q, env) {
+  const clientId = text(env && env.JAMENDO_CLIENT_ID);
+  if (!clientId) return [];
+  const u = new URL(JAMENDO_API + "/tracks/");
+  u.searchParams.set("client_id", clientId);
+  u.searchParams.set("format", "json");
+  u.searchParams.set("limit", "12");
+  u.searchParams.set("search", q);
+  u.searchParams.set("audioformat", "flac");
+  u.searchParams.set("include", "musicinfo");
+  const body = await getJson(u);
+  return (Array.isArray(body.results) ? body.results : [])
+    .filter(t => t && t.id && t.audio)
+    .map(t => ({
+      id: "jam:" + String(t.id),
+      title: text(t.name),
+      artist: text(t.artist_name) || "Jamendo artist",
+      album: text(t.album_name) || undefined,
+      duration: Number(t.duration) || undefined,
+      artworkURL: text(t.album_image || t.image) || undefined,
+      format: "flac",
+      audioQuality: "FLAC (signature checked at playback)",
+      source: "Jamendo",
+    }))
+    .filter(t => t.title);
+}
+
+const IA_LICENSES = [
+  "http://creativecommons.org/publicdomain/mark/1.0/",
+  "http://creativecommons.org/publicdomain/zero/1.0/",
+  "http://creativecommons.org/licenses/by/4.0/",
+  "http://creativecommons.org/licenses/by-sa/4.0/",
+  "http://creativecommons.org/licenses/by/3.0/",
+  "http://creativecommons.org/licenses/by-sa/3.0/",
+];
+
+function iaQuery(q) {
+  const safe = q.replace(/[\\/:"(){}\\[\\]^~*?]/g, " ").trim();
+  const licenses = IA_LICENSES.map(x => 'licenseurl:"' + x + '"').join(" OR ");
+  return '(title:(' + safe + ') OR creator:(' + safe + ')) AND mediatype:audio AND (' + licenses + ')';
+}
+
+async function searchArchive(q) {
+  const u = new URL(IA_SEARCH);
+  u.searchParams.set("q", iaQuery(q));
+  for (const f of ["identifier", "title", "creator", "licenseurl"]) u.searchParams.append("fl[]", f);
+  u.searchParams.set("rows", "8");
+  u.searchParams.set("output", "json");
+  const body = await getJson(u);
+  const docs = body && body.response && Array.isArray(body.response.docs) ? body.response.docs : [];
+
+  const checked = await Promise.all(docs.map(async d => {
+    const identifier = text(d.identifier);
+    const license = text(d.licenseurl);
+    if (!identifier || !IA_LICENSES.includes(license)) return null;
+    try {
+      const meta = await getJson("https://archive.org/metadata/" + encodeURIComponent(identifier));
+      const files = Array.isArray(meta.files) ? meta.files : [];
+      const file = files.find(x => {
+        const name = text(x.name);
+        return name && /\\.flac$/i.test(name) && !x.private && !x.source;
+      });
+      if (!file) return null;
+      return {
+        id: "ia:" + encodeURIComponent(identifier) + ":" + encodeURIComponent(file.name),
+        title: text(d.title) || identifier,
+        artist: Array.isArray(d.creator) ? d.creator.join(", ") : text(d.creator) || "Internet Archive",
+        duration: Number(file.length) && Number(file.bitrate) ? undefined : undefined,
+        artworkURL: "https://archive.org/services/img/" + encodeURIComponent(identifier),
+        format: "flac",
+        audioQuality: "FLAC (signature checked at playback)",
+        source: "Internet Archive",
+      };
+    } catch { return null; }
+  }));
+  return checked.filter(Boolean);
+}
+
+async function handleSearch(url, env) {
+  const q = text(url.searchParams.get("q"));
+  if (!q) return fail(400, "Parameter q kosong");
+  const results = await Promise.allSettled([
+    searchAudius(q, env),
+    searchJamendo(q, env),
+    searchArchive(q),
+  ]);
+  const tracks = [];
+  for (const r of results) if (r.status === "fulfilled") tracks.push(...r.value);
+  const seen = new Set();
+  const unique = tracks.filter(t => {
+    const k = (t.title + "|" + t.artist).toLowerCase();
+    if (seen.has(k)) return false;
+    seen.add(k);
+    return true;
+  });
+  return json({ tracks: unique, sources: {
+    audius: results[0].status === "fulfilled",
+    jamendo: results[1].status === "fulfilled" && !!text(env && env.JAMENDO_CLIENT_ID),
+    internetArchive: results[2].status === "fulfilled",
+  }});
+}
+
+function sniff(bytes) {
+  if (bytes.length >= 4 && bytes[0] === 0x66 && bytes[1] === 0x4c && bytes[2] === 0x61 && bytes[3] === 0x43)
+    return { ext: "flac", mime: "audio/flac", codec: "flac", format: "flac", quality: "Lossless (FLAC)" };
+  if ((bytes[0] === 0x49 && bytes[1] === 0x44 && bytes[2] === 0x33) ||
+      (bytes[0] === 0xff && (bytes[1] & 0xe0) === 0xe0))
+    return { ext: "mp3", mime: "audio/mpeg", codec: "mp3", format: "mp3", quality: "MP3" };
+  if (bytes.length >= 8 && bytes[4] === 0x66 && bytes[5] === 0x74 && bytes[6] === 0x79 && bytes[7] === 0x70)
+    return { ext: "m4a", mime: "audio/mp4", format: "m4a", quality: "M4A" };
+  return null;
+}
+
+function decodeIA(id) {
+  const parts = id.slice(3).split(":");
+  if (parts.length < 2) throw new ProviderError(400, "ID Archive tidak valid");
+  return { identifier: decodeURIComponent(parts[0]), filename: decodeURIComponent(parts.slice(1).join(":")) };
+}
+
+async function resolveAudio(id, env, range) {
+  if (id.startsWith("aud:")) {
+    const trackId = id.slice(4);
+    const headers = {};
+    if (env && env.AUDIUS_API_KEY) headers["x-api-key"] = env.AUDIUS_API_KEY;
+    if (range) headers.Range = range;
+    return fetch(AUDIUS_API + "/tracks/" + encodeURIComponent(trackId) + "/stream", {
+      headers, redirect: "follow", cf: { cacheTtl: 0 },
     });
-  } catch {
-    throw new UpstreamError(502, "Gagal konek ke upstream");
   }
 
-  if (res.status === 429) {
-    if (res.body) res.body.cancel();
-    if (retry) {
-      await new Promise((r) => setTimeout(r, 1500));
-      return upstreamFetch(url, extraHeaders, false);
-    }
-    throw new UpstreamError(429, "Rate limit");
+  if (id.startsWith("jam:")) {
+    const clientId = text(env && env.JAMENDO_CLIENT_ID);
+    if (!clientId) throw new ProviderError(503, "Jamendo belum dikonfigurasi: JAMENDO_CLIENT_ID diperlukan");
+    const u = new URL(JAMENDO_API + "/tracks/file/");
+    u.searchParams.set("client_id", clientId);
+    u.searchParams.set("id", id.slice(4));
+    u.searchParams.set("audioformat", "flac");
+    u.searchParams.set("action", "stream");
+    const headers = range ? { Range: range } : {};
+    return fetch(u, { headers, redirect: "follow", cf: { cacheTtl: 0 } });
   }
-  if (res.status === 403 || res.status === 401) {
-    if (res.body) res.body.cancel();
-    throw new UpstreamError(res.status, "Akses ditolak");
+
+  if (id.startsWith("ia:")) {
+    const { identifier, filename } = decodeIA(id);
+    const u = "https://archive.org/download/" + encodeURIComponent(identifier) + "/" + filename.split("/").map(encodeURIComponent).join("/");
+    const headers = range ? { Range: range } : {};
+    return fetch(u, { headers, redirect: "follow", cf: { cacheTtl: 0 } });
   }
-  return res;
+  throw new ProviderError(400, "Sumber track tidak dikenal");
 }
 
-async function readFirstBytes(res, n) {
+async function readPrefix(res, count) {
   if (!res.body) return new Uint8Array(0);
   const reader = res.body.getReader();
   const chunks = [];
   let total = 0;
-  while (total < n) {
+  while (total < count) {
     const { done, value } = await reader.read();
     if (done) break;
     chunks.push(value);
     total += value.length;
   }
-  await reader.cancel();
-  const out = new Uint8Array(Math.min(total, n));
-  let off = 0;
-  for (const c of chunks) {
-    const take = Math.min(c.length, n - off);
-    out.set(c.subarray(0, take), off);
-    off += take;
-    if (off >= n) break;
+  try { await reader.cancel(); } catch {}
+  const out = new Uint8Array(Math.min(total, count));
+  let offset = 0;
+  for (const chunk of chunks) {
+    const n = Math.min(chunk.length, count - offset);
+    out.set(chunk.subarray(0, n), offset);
+    offset += n;
+    if (offset >= count) break;
   }
   return out;
 }
 
-function sniffAudio(b) {
-  if (
-    b.length >= 4 &&
-    b[0] === 0x66 &&
-    b[1] === 0x4c &&
-    b[2] === 0x61 &&
-    b[3] === 0x43
-  ) {
-    const info = {
-      codec: "flac",
-      container: "flac",
-      format: "flac",
-      ext: ".flac",
-    };
-    if (b.length >= 22 && (b[4] & 0x7f) === 0) {
-      const o = 8;
-      const sr = (b[o + 10] << 12) | (b[o + 11] << 4) | (b[o + 12] >> 4);
-      const bd = (((b[o + 12] & 1) << 4) | (b[o + 13] >> 4)) + 1;
-      if (sr >= 8000 && sr <= 768000) info.sampleRate = sr;
-      if (bd >= 8 && bd <= 32) info.bitDepth = bd;
-    }
-    return info;
-  }
-  if (
-    (b[0] === 0x49 && b[1] === 0x44 && b[2] === 0x33) ||
-    (b[0] === 0xff && (b[1] & 0xe0) === 0xe0)
-  ) {
-    return { codec: "mp3", format: "mp3", ext: ".mp3" };
-  }
-  if (
-    b.length >= 8 &&
-    b[4] === 0x66 &&
-    b[5] === 0x74 &&
-    b[6] === 0x79 &&
-    b[7] === 0x70
-  ) {
-    return { format: "m4a", ext: ".m4a" };
-  }
-  return null;
-}
-
-function qualityLabel(info) {
-  if (info.codec === "flac") {
-    const parts = [];
-    if (info.bitDepth) parts.push(info.bitDepth + "-bit");
-    if (info.sampleRate) parts.push(info.sampleRate / 1000 + " kHz");
-    return "Lossless" + (parts.length ? " - " + parts.join(" / ") : "");
-  }
-  return String(info.format || "audio").toUpperCase();
-}
-
-const enc = new TextEncoder();
-
-function toBase64Url(bytes) {
-  let s = "";
-  for (const b of bytes) s += String.fromCharCode(b);
-  return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-}
-
-async function hmac(secret, msg) {
-  const key = await crypto.subtle.importKey(
-    "raw",
-    enc.encode(secret),
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign"],
-  );
-  return toBase64Url(
-    new Uint8Array(await crypto.subtle.sign("HMAC", key, enc.encode(msg))),
-  );
-}
-
-async function signedQuery(env, id) {
-  if (!env || !env.MEDIA_SECRET) return "";
-  const exp = Math.floor(Date.now() / 1000) + MEDIA_TTL_SECONDS;
-  return "?exp=" + exp + "&sig=" + await hmac(env.MEDIA_SECRET, id + "." + exp);
-}
-
-async function mediaAllowed(env, id, url) {
-  if (!env || !env.MEDIA_SECRET) return true;
-  const exp = url.searchParams.get("exp") || "";
-  const sig = url.searchParams.get("sig") || "";
-  if (!/^\d+$/.test(exp) || Number(exp) < Date.now() / 1000) return false;
-  const want = await hmac(env.MEDIA_SECRET, id + "." + exp);
-  if (want.length !== sig.length) return false;
-  let diff = 0;
-  for (let i = 0; i < want.length; i++) {
-    diff |= want.charCodeAt(i) ^ sig.charCodeAt(i);
-  }
-  return diff === 0;
-}
-
-function mapTrack(t, origin) {
-  const id = String(t.trackId || t.id || "");
-  const artists =
-    Array.isArray(t.artistNames) && t.artistNames.length
-      ? t.artistNames
-      : t.artists
-        ? t.artists.map((a) => a.name)
-        : [];
-  const ms = Number(t.duration) || 0;
-  return {
-    id,
-    title: t.title || "",
-    artist: artists.join(", ") || undefined,
-    album: t.albumTitle || undefined,
-    duration: ms ? ms / 1000 : undefined,
-    artworkURL: t.artwork
-      ? origin + "/art?u=" + encodeURIComponent(t.artwork)
-      : undefined,
-    format: "flac",
-    audioQuality: "LOSSLESS",
-    playable: t.playable === false ? false : undefined,
-  };
-}
-
-// Handlers
-
-async function handleSearch(url, origin) {
-  const q = (url.searchParams.get("q") || "").trim();
-  if (!q) return errorResponse(400, "Parameter q kosong");
-
-  const target = new URL(BASE_URL + SEARCH_PATH);
-  target.searchParams.set(SEARCH_PARAM, q);
-
-  const res = await upstreamFetch(target.toString());
-  if (!res.ok) throw new UpstreamError(res.status, "Gagal search");
-
-  const body = await res.json();
-  const items = body.tracks || (body.data && body.data.items) || body.items || [];
-  const tracks = items
-    .map((t) => mapTrack(t, origin))
-    .filter((t) => t.id && t.title && t.playable !== false);
-
-  return json({ tracks });
-}
-
-async function handleStream(url, origin, env) {
-  const id = decodeURIComponent(url.pathname.slice("/stream/".length)).trim();
-  const res = await upstreamFetch(
-    BASE_URL + TRACK_PATH + encodeURIComponent(id),
-    { Range: "bytes=0-63" },
-  );
-  if (!res.ok && res.status !== 206)
-    throw new UpstreamError(res.status, "Gagal ambil audio");
-
-  const bytes = await readFirstBytes(res, 64);
-  const info = sniffAudio(bytes);
-  if (!info) throw new UpstreamError(502, "Format tidak dikenali");
-
-  const mediaUrl = origin + "/media/" + encodeURIComponent(id) + info.ext + await signedQuery(env, id);
+async function handleStream(id, origin, env) {
+  const res = await resolveAudio(id, env, "bytes=0-63");
+  if (!res.ok && res.status !== 206) throw new ProviderError(res.status, "Audio tidak tersedia dari sumber ini");
+  const info = sniff(await readPrefix(res, 64));
+  if (!info) throw new ProviderError(415, "Format audio tidak dikenali; tidak akan diberi label lossless");
   return json({
-    url: mediaUrl,
+    url: origin + "/media/" + encodeURIComponent(id) + "." + info.ext,
     format: info.format,
-    quality: qualityLabel(info),
-    container: info.container,
+    quality: info.quality,
+    codec: info.codec,
+    container: info.format,
     manifest: "none",
     encrypted: false,
-    ...(info.codec && { codec: info.codec }),
-    ...(info.sampleRate && { sampleRate: info.sampleRate }),
-    ...(info.bitDepth && { bitDepth: info.bitDepth }),
   });
 }
 
-async function handleMedia(request, url, env) {
-  const raw = decodeURIComponent(url.pathname.slice("/media/".length));
-  const id = raw.replace(/\.[A-Za-z0-9]{2,5}$/, "").trim();
-
-  if (!(await mediaAllowed(env, id, url)))
-    return errorResponse(403, "URL expired");
-
-  const fwd = {};
-  const range = request.headers.get("Range");
-  if (range) fwd.Range = range;
-
-  const audio = await upstreamFetch(
-    BASE_URL + TRACK_PATH + encodeURIComponent(id),
-    fwd,
-  );
-  if (!audio.ok && audio.status !== 206)
-    throw new UpstreamError(audio.status, "Gagal stream");
-
-  const headers = new Headers(CORS_HEADERS);
-  for (const h of [
-    "Content-Type",
-    "Content-Length",
-    "Content-Range",
-    "Accept-Ranges",
-  ]) {
+async function handleMedia(request, id, env) {
+  const range = request.headers.get("Range") || "";
+  const audio = await resolveAudio(id, env, range);
+  if (!audio.ok && audio.status !== 206) throw new ProviderError(audio.status, "Gagal mengambil audio");
+  const headers = new Headers(CORS);
+  for (const h of ["Content-Type", "Content-Length", "Content-Range", "Accept-Ranges"]) {
     const v = audio.headers.get(h);
     if (v) headers.set(h, v);
   }
-  headers.set("Accept-Ranges", "bytes");
   headers.set("Cache-Control", "no-store");
-
-  const ext = (raw.match(/\.([A-Za-z0-9]{2,5})$/) || [])[1];
-  const map = { flac: "audio/flac", mp3: "audio/mpeg", m4a: "audio/mp4" };
-  if (ext && map[ext.toLowerCase()])
-    headers.set("Content-Type", map[ext.toLowerCase()]);
-
+  headers.set("Accept-Ranges", "bytes");
   if (request.method === "HEAD") {
     if (audio.body) audio.body.cancel();
     return new Response(null, { status: audio.status, headers });
   }
-
   return new Response(audio.body, { status: audio.status, headers });
 }
 
-async function handleArt(url, ctx) {
+async function handleArt(url) {
   let target;
-  try {
-    target = new URL(url.searchParams.get("u") || "");
-  } catch {
-    return errorResponse(400, "URL invalid");
-  }
-  if (target.hostname !== new URL(BASE_URL).hostname)
-    return errorResponse(403, "Host tidak diizinkan");
-
-  const cache = caches.default;
-  const cacheKey = new Request(url.toString(), { method: "GET" });
-  const cached = await cache.match(cacheKey);
-  if (cached) return cached;
-
-  const res = await upstreamFetch(target.toString(), { Accept: "image/*,*/*" });
-  if (!res.ok) throw new UpstreamError(res.status, "Gagal ambil art");
-
-  const headers = new Headers(CORS_HEADERS);
+  try { target = new URL(url.searchParams.get("u") || ""); }
+  catch { return fail(400, "URL artwork tidak valid"); }
+  const allowed = ["audius.co", "usercontent.jamendo.com", "archive.org"];
+  if (!allowed.some(h => target.hostname === h || target.hostname.endsWith("." + h)))
+    return fail(403, "Host artwork tidak diizinkan");
+  const res = await fetch(target, { cf: { cacheTtl: 86400 } });
+  if (!res.ok) return fail(res.status, "Artwork tidak tersedia");
+  const headers = new Headers(CORS);
   headers.set("Content-Type", res.headers.get("Content-Type") || "image/jpeg");
   headers.set("Cache-Control", "public, max-age=86400");
-
-  const response = new Response(res.body, { status: 200, headers });
-  ctx.waitUntil(cache.put(cacheKey, response.clone()));
-  return response;
+  return new Response(res.body, { headers });
 }
 
-// Entry point
-
 export default {
-  async fetch(request, env, ctx) {
-    if (request.method === "OPTIONS")
-      return new Response(null, { status: 204, headers: CORS_HEADERS });
-
+  async fetch(request, env) {
+    if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
     const url = new URL(request.url);
-    const origin = url.origin;
     const path = url.pathname.replace(/\/+$/, "") || "/";
-
     try {
       if (path === "/" || path === "/manifest.json") return json(MANIFEST);
-      if (path === "/search") return await handleSearch(url, origin);
-      if (path.startsWith("/stream/"))
-        return await handleStream(url, origin, env);
-      if (path.startsWith("/media/")) return await handleMedia(request, url, env);
-      if (path === "/art") return await handleArt(url, ctx);
-      return errorResponse(404, "Not Found");
+      if (path === "/search" && request.method === "GET") return await handleSearch(url, env);
+      if (path === "/art" && request.method === "GET") return await handleArt(url);
+      if (path.startsWith("/stream/") && request.method === "GET") {
+        const id = decodeURIComponent(path.slice("/stream/".length));
+        return await handleStream(id, url.origin, env);
+      }
+      if (path.startsWith("/media/") && (request.method === "GET" || request.method === "HEAD")) {
+        const raw = decodeURIComponent(path.slice("/media/".length));
+        const id = raw.replace(/\.(flac|mp3|m4a)$/i, "");
+        return await handleMedia(request, id, env);
+      }
+      return fail(404, "Not Found");
     } catch (e) {
-      console.error("Worker Error:", e);
-      return errorResponse(e.status || 500, e.message || "Internal Error");
+      console.error("Citrus error:", e);
+      return fail(e.status || 502, e.message || "Provider error");
     }
   },
 };
