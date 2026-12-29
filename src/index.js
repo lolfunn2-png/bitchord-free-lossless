@@ -1,183 +1,385 @@
-const ARCHIVE = "https://archive.org";
-const MAX_ITEMS = 6;
-const MAX_ROWS = 30;
-const MIN_SECONDS = 20;
-const MAX_SECONDS = 45 * 60;
-const CACHE = "public, max-age=300";
+/**
+ * BitChord HTTP Source Addon - Citrus Lossless
+ * Author: Asphyx
+ * Platform: Cloudflare Workers (Module Worker)
+ */
 
-function json(data, status = 200) {
+const BASE_URL = "https://tracks.monochrome.st";
+const SEARCH_PATH = "/search";
+const SEARCH_PARAM = "q";
+const TRACK_PATH = "/track/";
+
+const OWNER = "Asphyx";
+const CHECK_VALID_LOSSLESS = 0;
+const ALLOW_DOWNLOADS = 1;
+const MEDIA_TTL_SECONDS = 3600;
+
+const MANIFEST = {
+  id: "dev.asphyx.citrus",
+  name: "Citrus Lossless",
+  version: "2.4.1-native",
+  author: OWNER,
+  owner: OWNER,
+  description: "Citrus Lossless - Powered By Monochrome (FLAC / Lossless / Hi-Res)",
+  resources: ["search", "stream"],
+  allowDownloads: ALLOW_DOWNLOADS,
+  checkValidLossless: CHECK_VALID_LOSSLESS,
+  qualities: ["FLAC", "Lossless", "Hi-Res"],
+  bitchordAuth: true,
+};
+
+const UPSTREAM_HEADERS = {
+  Origin: "https://monochrome.st",
+  Referer: "https://monochrome.st/",
+  "User-Agent":
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+  Accept: "*/*",
+  "Accept-Language": "en-US,en;q=0.9",
+  Connection: "keep-alive",
+  "Sec-Fetch-Dest": "audio",
+  "Sec-Fetch-Mode": "no-cors",
+  "Sec-Fetch-Site": "same-site",
+};
+
+const CORS_HEADERS = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "GET, OPTIONS, HEAD",
+  "Access-Control-Allow-Headers": "*",
+  "Access-Control-Expose-Headers":
+    "Content-Length, Content-Range, Accept-Ranges, Content-Type",
+};
+
+// Helpers
+
+function json(data, status = 200, extra = {}) {
   return new Response(JSON.stringify(data), {
     status,
-    headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store", "access-control-allow-origin": "*" }
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+      ...CORS_HEADERS,
+      ...extra,
+    },
   });
 }
-function encodeId(value) {
-  const bytes = new TextEncoder().encode(value);
-  let binary = "";
-  for (const byte of bytes) binary += String.fromCharCode(byte);
-  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+
+function errorResponse(status, message, extra = {}) {
+  return json({ error: message, status }, status, extra);
 }
-function decodeId(value) {
-  const base = value.replace(/-/g, "+").replace(/_/g, "/");
-  const binary = atob(base + "=".repeat((4 - base.length % 4) % 4));
-  const bytes = Uint8Array.from(binary, c => c.charCodeAt(0));
-  return new TextDecoder().decode(bytes);
+
+class UpstreamError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
 }
-function trackId(identifier, filename) {
-  return `archive:${identifier}:${encodeId(filename)}`;
-}
-function parseTrackId(value) {
-  if (!value.startsWith("archive:")) return null;
-  const rest = value.slice(8);
-  const cut = rest.indexOf(":");
-  if (cut < 1) return null;
+
+async function upstreamFetch(url, extraHeaders = {}, retry = true) {
+  let res;
   try {
-    return { identifier: rest.slice(0, cut), filename: decodeId(rest.slice(cut + 1)) };
+    res = await fetch(url, {
+      headers: { ...UPSTREAM_HEADERS, ...extraHeaders },
+      cf: { cacheTtl: 0 },
+    });
   } catch {
-    return null;
+    throw new UpstreamError(502, "Gagal konek ke upstream");
   }
+
+  if (res.status === 429) {
+    if (res.body) res.body.cancel();
+    if (retry) {
+      await new Promise((r) => setTimeout(r, 1500));
+      return upstreamFetch(url, extraHeaders, false);
+    }
+    throw new UpstreamError(429, "Rate limit");
+  }
+  if (res.status === 403 || res.status === 401) {
+    if (res.body) res.body.cancel();
+    throw new UpstreamError(res.status, "Akses ditolak");
+  }
+  return res;
 }
-function allowedLicense(value) {
-  const license = String(value || "").toLowerCase();
-  return license.includes("creativecommons.org/publicdomain/") ||
-    license.includes("creativecommons.org/licenses/by/") ||
-    license.includes("creativecommons.org/licenses/by-sa/") ||
-    license.includes("creativecommons.org/publicdomain/zero/");
-}
-function durationSeconds(value) {
-  const n = Number(value);
-  return Number.isFinite(n) && n >= MIN_SECONDS && n <= MAX_SECONDS ? Math.round(n * 10) / 10 : null;
-}
-function titleFromFilename(value) {
-  return String(value || "").replace(/\.flac$/i, "").replace(/^\s*\d{1,3}\s*[-._)\]]*\s+/, "").replace(/_/g, " ").trim();
-}
-function mediaUrl(identifier, filename) {
-  const path = filename.split("/").map(encodeURIComponent).join("/");
-  return `${ARCHIVE}/download/${encodeURIComponent(identifier)}/${path}`;
-}
-function parseFlacHeader(bytes) {
-  if (bytes.length < 42 || String.fromCharCode(...bytes.slice(0, 4)) !== "fLaC") return null;
-  if ((bytes[4] & 0x7f) !== 0) return null;
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const packed = (BigInt(view.getUint32(18, false)) << 32n) | BigInt(view.getUint32(22, false));
-  const sampleRate = Number((packed >> 44n) & 0xfffffn);
-  const channels = Number((packed >> 41n) & 7n) + 1;
-  const bitDepth = Number((packed >> 36n) & 31n) + 1;
-  const samples = Number(packed & 0xfffffffffn);
-  if (!sampleRate || !bitDepth) return null;
-  return { sampleRate, bitDepth, channels, duration: samples ? samples / sampleRate : null };
-}
-async function probeFlac(url) {
-  const response = await fetch(url, { headers: { Range: "bytes=0-41", "User-Agent": "BitChord-Free-Lossless/1.0" }, redirect: "follow" });
-  if (!response.ok && response.status !== 206) throw new Error("Archive media probe failed");
-  const reader = response.body?.getReader();
-  if (!reader) throw new Error("No media response body");
+
+async function readFirstBytes(res, n) {
+  if (!res.body) return new Uint8Array(0);
+  const reader = res.body.getReader();
   const chunks = [];
-  let length = 0;
+  let total = 0;
+  while (total < n) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    total += value.length;
+  }
+  await reader.cancel();
+  const out = new Uint8Array(Math.min(total, n));
+  let off = 0;
+  for (const c of chunks) {
+    const take = Math.min(c.length, n - off);
+    out.set(c.subarray(0, take), off);
+    off += take;
+    if (off >= n) break;
+  }
+  return out;
+}
+
+function sniffAudio(b) {
+  if (
+    b.length >= 4 &&
+    b[0] === 0x66 &&
+    b[1] === 0x4c &&
+    b[2] === 0x61 &&
+    b[3] === 0x43
+  ) {
+    const info = {
+      codec: "flac",
+      container: "flac",
+      format: "flac",
+      ext: ".flac",
+    };
+    if (b.length >= 22 && (b[4] & 0x7f) === 0) {
+      const o = 8;
+      const sr = (b[o + 10] << 12) | (b[o + 11] << 4) | (b[o + 12] >> 4);
+      const bd = (((b[o + 12] & 1) << 4) | (b[o + 13] >> 4)) + 1;
+      if (sr >= 8000 && sr <= 768000) info.sampleRate = sr;
+      if (bd >= 8 && bd <= 32) info.bitDepth = bd;
+    }
+    return info;
+  }
+  if (
+    (b[0] === 0x49 && b[1] === 0x44 && b[2] === 0x33) ||
+    (b[0] === 0xff && (b[1] & 0xe0) === 0xe0)
+  ) {
+    return { codec: "mp3", format: "mp3", ext: ".mp3" };
+  }
+  if (
+    b.length >= 8 &&
+    b[4] === 0x66 &&
+    b[5] === 0x74 &&
+    b[6] === 0x79 &&
+    b[7] === 0x70
+  ) {
+    return { format: "m4a", ext: ".m4a" };
+  }
+  return null;
+}
+
+function qualityLabel(info) {
+  if (info.codec === "flac") {
+    const parts = [];
+    if (info.bitDepth) parts.push(info.bitDepth + "-bit");
+    if (info.sampleRate) parts.push(info.sampleRate / 1000 + " kHz");
+    return "Lossless" + (parts.length ? " - " + parts.join(" / ") : "");
+  }
+  return String(info.format || "audio").toUpperCase();
+}
+
+const enc = new TextEncoder();
+
+function toBase64Url(bytes) {
+  let s = "";
+  for (const b of bytes) s += String.fromCharCode(b);
+  return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+async function hmac(secret, msg) {
+  const key = await crypto.subtle.importKey(
+    "raw",
+    enc.encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  return toBase64Url(
+    new Uint8Array(await crypto.subtle.sign("HMAC", key, enc.encode(msg))),
+  );
+}
+
+async function signedQuery(env, id) {
+  if (!env || !env.MEDIA_SECRET) return "";
+  const exp = Math.floor(Date.now() / 1000) + MEDIA_TTL_SECONDS;
+  return "?exp=" + exp + "&sig=" + await hmac(env.MEDIA_SECRET, id + "." + exp);
+}
+
+async function mediaAllowed(env, id, url) {
+  if (!env || !env.MEDIA_SECRET) return true;
+  const exp = url.searchParams.get("exp") || "";
+  const sig = url.searchParams.get("sig") || "";
+  if (!/^\d+$/.test(exp) || Number(exp) < Date.now() / 1000) return false;
+  const want = await hmac(env.MEDIA_SECRET, id + "." + exp);
+  if (want.length !== sig.length) return false;
+  let diff = 0;
+  for (let i = 0; i < want.length; i++) {
+    diff |= want.charCodeAt(i) ^ sig.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+function mapTrack(t, origin) {
+  const id = String(t.trackId || t.id || "");
+  const artists =
+    Array.isArray(t.artistNames) && t.artistNames.length
+      ? t.artistNames
+      : t.artists
+        ? t.artists.map((a) => a.name)
+        : [];
+  const ms = Number(t.duration) || 0;
+  return {
+    id,
+    title: t.title || "",
+    artist: artists.join(", ") || undefined,
+    album: t.albumTitle || undefined,
+    duration: ms ? ms / 1000 : undefined,
+    artworkURL: t.artwork
+      ? origin + "/art?u=" + encodeURIComponent(t.artwork)
+      : undefined,
+    format: "flac",
+    audioQuality: "LOSSLESS",
+    playable: t.playable === false ? false : undefined,
+  };
+}
+
+// Handlers
+
+async function handleSearch(url, origin) {
+  const q = (url.searchParams.get("q") || "").trim();
+  if (!q) return errorResponse(400, "Parameter q kosong");
+
+  const target = new URL(BASE_URL + SEARCH_PATH);
+  target.searchParams.set(SEARCH_PARAM, q);
+
+  const res = await upstreamFetch(target.toString());
+  if (!res.ok) throw new UpstreamError(res.status, "Gagal search");
+
+  const body = await res.json();
+  const items = body.tracks || (body.data && body.data.items) || body.items || [];
+  const tracks = items
+    .map((t) => mapTrack(t, origin))
+    .filter((t) => t.id && t.title && t.playable !== false);
+
+  return json({ tracks });
+}
+
+async function handleStream(url, origin, env) {
+  const id = decodeURIComponent(url.pathname.slice("/stream/".length)).trim();
+  const res = await upstreamFetch(
+    BASE_URL + TRACK_PATH + encodeURIComponent(id),
+    { Range: "bytes=0-63" },
+  );
+  if (!res.ok && res.status !== 206)
+    throw new UpstreamError(res.status, "Gagal ambil audio");
+
+  const bytes = await readFirstBytes(res, 64);
+  const info = sniffAudio(bytes);
+  if (!info) throw new UpstreamError(502, "Format tidak dikenali");
+
+  const mediaUrl = origin + "/media/" + encodeURIComponent(id) + info.ext + await signedQuery(env, id);
+  return json({
+    url: mediaUrl,
+    format: info.format,
+    quality: qualityLabel(info),
+    container: info.container,
+    manifest: "none",
+    encrypted: false,
+    ...(info.codec && { codec: info.codec }),
+    ...(info.sampleRate && { sampleRate: info.sampleRate }),
+    ...(info.bitDepth && { bitDepth: info.bitDepth }),
+  });
+}
+
+async function handleMedia(request, url, env) {
+  const raw = decodeURIComponent(url.pathname.slice("/media/".length));
+  const id = raw.replace(/\.[A-Za-z0-9]{2,5}$/, "").trim();
+
+  if (!(await mediaAllowed(env, id, url)))
+    return errorResponse(403, "URL expired");
+
+  const fwd = {};
+  const range = request.headers.get("Range");
+  if (range) fwd.Range = range;
+
+  const audio = await upstreamFetch(
+    BASE_URL + TRACK_PATH + encodeURIComponent(id),
+    fwd,
+  );
+  if (!audio.ok && audio.status !== 206)
+    throw new UpstreamError(audio.status, "Gagal stream");
+
+  const headers = new Headers(CORS_HEADERS);
+  for (const h of [
+    "Content-Type",
+    "Content-Length",
+    "Content-Range",
+    "Accept-Ranges",
+  ]) {
+    const v = audio.headers.get(h);
+    if (v) headers.set(h, v);
+  }
+  headers.set("Accept-Ranges", "bytes");
+  headers.set("Cache-Control", "no-store");
+
+  const ext = (raw.match(/\.([A-Za-z0-9]{2,5})$/) || [])[1];
+  const map = { flac: "audio/flac", mp3: "audio/mpeg", m4a: "audio/mp4" };
+  if (ext && map[ext.toLowerCase()])
+    headers.set("Content-Type", map[ext.toLowerCase()]);
+
+  if (request.method === "HEAD") {
+    if (audio.body) audio.body.cancel();
+    return new Response(null, { status: audio.status, headers });
+  }
+
+  return new Response(audio.body, { status: audio.status, headers });
+}
+
+async function handleArt(url, ctx) {
+  let target;
   try {
-    while (length < 42) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      chunks.push(value);
-      length += value.length;
-    }
-  } finally {
-    try { await reader.cancel(); } catch {}
+    target = new URL(url.searchParams.get("u") || "");
+  } catch {
+    return errorResponse(400, "URL invalid");
   }
-  const head = new Uint8Array(Math.min(length, 42));
-  let offset = 0;
-  for (const chunk of chunks) {
-    const take = Math.min(chunk.length, head.length - offset);
-    if (take <= 0) break;
-    head.set(chunk.subarray(0, take), offset);
-    offset += take;
-  }
-  const info = parseFlacHeader(head);
-  if (!info) throw new Error("File signature is not FLAC; refusing to label it lossless");
-  const range = response.headers.get("content-range") || "";
-  const total = Number(range.split("/").pop());
-  return { ...info, bytes: Number.isFinite(total) ? total : null };
+  if (target.hostname !== new URL(BASE_URL).hostname)
+    return errorResponse(403, "Host tidak diizinkan");
+
+  const cache = caches.default;
+  const cacheKey = new Request(url.toString(), { method: "GET" });
+  const cached = await cache.match(cacheKey);
+  if (cached) return cached;
+
+  const res = await upstreamFetch(target.toString(), { Accept: "image/*,*/*" });
+  if (!res.ok) throw new UpstreamError(res.status, "Gagal ambil art");
+
+  const headers = new Headers(CORS_HEADERS);
+  headers.set("Content-Type", res.headers.get("Content-Type") || "image/jpeg");
+  headers.set("Cache-Control", "public, max-age=86400");
+
+  const response = new Response(res.body, { status: 200, headers });
+  ctx.waitUntil(cache.put(cacheKey, response.clone()));
+  return response;
 }
-async function searchArchive(query) {
-  const safe = query.replace(/[+\-!(){}\[\]^"~*?:\\/]/g, " ").replace(/\s+/g, " ").trim();
-  if (!safe) return [];
-  const params = new URLSearchParams({
-    q: `mediatype:audio AND format:Flac AND (title:(${safe}) OR creator:(${safe}))`,
-    rows: String(MAX_ITEMS),
-    page: "1",
-    output: "json",
-    "sort[]": "downloads desc"
-  });
-  for (const field of ["identifier", "title", "creator"]) params.append("fl[]", field);
-  const response = await fetch(`${ARCHIVE}/advancedsearch.php?${params}`, { headers: { "User-Agent": "BitChord-Free-Lossless/1.0" } });
-  if (!response.ok) throw new Error(`Archive search HTTP ${response.status}`);
-  const payload = await response.json();
-  const docs = payload?.response?.docs || [];
-  const expanded = await Promise.all(docs.slice(0, MAX_ITEMS).map(async doc => {
+
+// Entry point
+
+export default {
+  async fetch(request, env, ctx) {
+    if (request.method === "OPTIONS")
+      return new Response(null, { status: 204, headers: CORS_HEADERS });
+
+    const url = new URL(request.url);
+    const origin = url.origin;
+    const path = url.pathname.replace(/\/+$/, "") || "/";
+
     try {
-      const res = await fetch(`${ARCHIVE}/metadata/${encodeURIComponent(doc.identifier)}`, { headers: { "User-Agent": "BitChord-Free-Lossless/1.0" } });
-      if (!res.ok) return [];
-      const metadata = await res.json();
-      const meta = metadata.metadata || {};
-      if (!allowedLicense(meta.licenseurl || doc.licenseurl)) return [];
-      const creator = Array.isArray(doc.creator) ? doc.creator[0] : (doc.creator || meta.creator || "");
-      const artwork = (metadata.files || []).some(f => f.name === "__ia_thumb.jpg")
-        ? `${ARCHIVE}/download/${encodeURIComponent(doc.identifier)}/__ia_thumb.jpg` : undefined;
-      return (metadata.files || []).filter(file => {
-        const name = String(file.name || "");
-        return /\.flac$/i.test(name) && !/^(__|spectrogram)/i.test(name) && durationSeconds(file.length) !== null;
-      }).map(file => ({
-        id: trackId(doc.identifier, String(file.name)),
-        title: titleFromFilename(file.name) || String(doc.title || "Untitled"),
-        artist: String(creator).trim(),
-        album: String(doc.title || meta.title || ""),
-        duration: durationSeconds(file.length),
-        artworkURL: artwork,
-        albumArtworkURL: artwork,
-        format: "flac",
-        audioQuality: "LOSSLESS"
-      }));
-    } catch {
-      return [];
+      if (path === "/" || path === "/manifest.json") return json(MANIFEST);
+      if (path === "/search") return await handleSearch(url, origin);
+      if (path.startsWith("/stream/"))
+        return await handleStream(url, origin, env);
+      if (path.startsWith("/media/")) return await handleMedia(request, url, env);
+      if (path === "/art") return await handleArt(url, ctx);
+      return errorResponse(404, "Not Found");
+    } catch (e) {
+      console.error("Worker Error:", e);
+      return errorResponse(e.status || 500, e.message || "Internal Error");
     }
-  }));
-  return expanded.flat().slice(0, MAX_ROWS);
-}
-async function handle(request) {
-  const url = new URL(request.url);
-  if (request.method === "OPTIONS") return new Response(null, { headers: { "access-control-allow-origin": "*", "access-control-allow-methods": "GET, OPTIONS", "access-control-allow-headers": "*" } });
-  if (url.pathname === "/health") return json({ ok: true, service: "BitChord Free Lossless", source: "Internet Archive (license-filtered)" });
-  if (url.pathname === "/manifest.json") return json({
-    id: "dev.lolfunn2.bitchord.freeflac",
-    name: "Free Lossless · Internet Archive",
-    version: "1.0.0",
-    resources: ["search", "stream"],
-    settings: [{ key: "quality", type: "select", default: "lossless", options: [{ label: "Lossless FLAC", value: "lossless" }] }]
-  });
-  if (url.pathname === "/search") {
-    const q = (url.searchParams.get("q") || "").trim();
-    if (!q) return json({ tracks: [] });
-    try { return json({ tracks: await searchArchive(q) }); }
-    catch (error) { return json({ error: "UPSTREAM_UNAVAILABLE", message: error.message }, 502); }
-  }
-  if (url.pathname.startsWith("/stream/")) {
-    let id;
-    try { id = decodeURIComponent(url.pathname.slice("/stream/".length)); } catch { return json({ error: "NOT_FOUND" }, 404); }
-    const parsed = parseTrackId(id);
-    if (!parsed) return json({ error: "NOT_FOUND" }, 404);
-    const media = mediaUrl(parsed.identifier, parsed.filename);
-    try {
-      const info = await probeFlac(media);
-      return json({
-        url: media, codec: "flac", container: "flac", manifest: "none", encrypted: false,
-        sampleRate: info.sampleRate, bitDepth: info.bitDepth,
-        bitrate: info.bytes && info.duration ? Math.round(info.bytes * 8 / info.duration / 1000) : undefined,
-        quality: `Lossless FLAC · ${info.bitDepth}-bit / ${(info.sampleRate / 1000).toFixed(1)} kHz`
-      });
-    } catch (error) {
-      return json({ error: "NOT_FOUND", message: error.message }, 404);
-    }
-  }
-  return json({ error: "NOT_FOUND" }, 404);
-}
-export default { fetch: handle };
+  },
+};
