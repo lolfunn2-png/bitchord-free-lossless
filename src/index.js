@@ -25,7 +25,6 @@ const MANIFEST = {
   allowDownloads: ALLOW_DOWNLOADS,
   checkValidLossless: CHECK_VALID_LOSSLESS,
   qualities: ["FLAC", "Lossless", "Hi-Res"],
-  bitchordAuth: true,
 };
 
 const UPSTREAM_HEADERS = {
